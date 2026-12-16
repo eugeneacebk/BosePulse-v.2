@@ -114,7 +114,6 @@ class PulseService : Service(), SensorEventListener {
             val dur = cfg.pulseMs.coerceIn(20, 200).toLong()
 
             if (Build.VERSION.SDK_INT >= 26) {
-                // Тестовый рисунок: 2 глубоких басовых удара + 2 быстрых верхних щелчка
                 val timings = longArrayOf(0L, dur, 110L, dur, 140L, 28L, 85L, 28L)
                 val amps = intArrayOf(0, bassAmp, 0, bassAmp, 0, highAmp, 0, highAmp)
                 vibrator.vibrate(VibrationEffect.createWaveform(timings, amps, -1))
@@ -260,7 +259,6 @@ class PulseService : Service(), SensorEventListener {
 
         if (isIncomingCall && deviceIsSilentOrVibrate && !cfg.silentVibrateSync) return
 
-        // При входящем звонке НИКОГДА не запускаем свой MediaPlayer (звук играет системный звонок Android)
         isSystemCallSyncMode = isIncomingCall
         if (!isIncomingCall) {
             _isTestPlaying.value = true
@@ -508,7 +506,7 @@ class PulseService : Service(), SensorEventListener {
                             val snapDur = if (bp.isSubBass) (baseDuration * 0.65f).toLong().coerceAtLeast(22L) else 24L
                             vibrator.vibrate(VibrationEffect.createOneShot(snapDur, peakAmp))
                         }
-                        else -> { // "Волна X-Axis"
+                        else -> {
                             if (bp.isSubBass) {
                                 val attack = (baseDuration * 0.35f).toLong().coerceAtLeast(12L)
                                 val sustain = (baseDuration * 0.45f).toLong().coerceAtLeast(15L)
@@ -716,7 +714,7 @@ object BeatAnalyzer {
 
     fun analyzeDetailed(context: Context, uri: Uri, sensitivity: Float, bassOnly: Boolean): AnalysisOutcome {
         val extractor = MediaExtractor()
-        var codec: MediaCodec? = null
+        var codecToClose: MediaCodec? = null
         try {
             val file = uri.path?.let { File(it) }
             if (file != null && (!file.exists() || file.length() == 0L)) {
@@ -739,13 +737,14 @@ object BeatAnalyzer {
             val durationUs = if (sourceFormat.containsKey(MediaFormat.KEY_DURATION)) sourceFormat.getLong(MediaFormat.KEY_DURATION) else 0L
             extractor.selectTrack(track)
 
-            codec = try {
+            val activeCodec = try {
                 MediaCodec.createDecoderByType(mimeType)
             } catch (_: Exception) {
                 return AnalysisOutcome.UnsupportedFormat
             }
-            codec.configure(sourceFormat, null, null, 0)
-            codec.start()
+            codecToClose = activeCodec
+            activeCodec.configure(sourceFormat, null, null, 0)
+            activeCodec.start()
 
             var sampleRate = sourceFormat.getIntegerOr(MediaFormat.KEY_SAMPLE_RATE, 44100)
             var channels = sourceFormat.getIntegerOr(MediaFormat.KEY_CHANNEL_COUNT, 2).coerceAtLeast(1)
@@ -764,34 +763,34 @@ object BeatAnalyzer {
 
             while (!outputDone) {
                 if (!inputDone) {
-                    val inputIndex = codec.dequeueInputBuffer(10_000)
+                    val inputIndex = activeCodec.dequeueInputBuffer(10_000)
                     if (inputIndex >= 0) {
-                        val input = codec.getInputBuffer(inputIndex) ?: continue
+                        val input = activeCodec.getInputBuffer(inputIndex) ?: continue
                         input.clear()
                         val size = extractor.readSampleData(input, 0)
                         if (size < 0) {
-                            codec.queueInputBuffer(inputIndex, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                            activeCodec.queueInputBuffer(inputIndex, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
                             inputDone = true
                         } else {
-                            codec.queueInputBuffer(inputIndex, 0, size, extractor.sampleTime, 0)
+                            activeCodec.queueInputBuffer(inputIndex, 0, size, extractor.sampleTime, 0)
                             extractor.advance()
                         }
                     }
                 }
                 val info = MediaCodec.BufferInfo()
-                val outputIndex = codec.dequeueOutputBuffer(info, 10_000)
+                val outputIndex = activeCodec.dequeueOutputBuffer(info, 10_000)
                 if (outputIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
-                    val outFormat = codec.outputFormat
+                    val outFormat = activeCodec.outputFormat
                     sampleRate = outFormat.getIntegerOr(MediaFormat.KEY_SAMPLE_RATE, sampleRate)
                     channels = outFormat.getIntegerOr(MediaFormat.KEY_CHANNEL_COUNT, channels).coerceAtLeast(1)
                 } else if (outputIndex >= 0) {
-                    val output = codec.getOutputBuffer(outputIndex)
+                    val output = activeCodec.getOutputBuffer(outputIndex)
                     if (output != null && info.size > 0) {
                         val pcm = output.duplicate().order(java.nio.ByteOrder.LITTLE_ENDIAN)
                         pcm.position(info.offset)
                         pcm.limit(info.offset + info.size)
                         val isFloat = Build.VERSION.SDK_INT >= 24 &&
-                            codec.outputFormat.getIntegerOr(MediaFormat.KEY_PCM_ENCODING, android.media.AudioFormat.ENCODING_PCM_16BIT) == android.media.AudioFormat.ENCODING_PCM_FLOAT
+                            activeCodec.outputFormat.getIntegerOr(MediaFormat.KEY_PCM_ENCODING, android.media.AudioFormat.ENCODING_PCM_16BIT) == android.media.AudioFormat.ENCODING_PCM_FLOAT
                         val bytesPerSample = if (isFloat) 4 else 2
                         val samplesInBuffer = pcm.remaining() / bytesPerSample
                         for (sampleIndex in 0 until samplesInBuffer) {
@@ -815,7 +814,7 @@ object BeatAnalyzer {
                         }
                     }
                     if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) outputDone = true
-                    codec.releaseOutputBuffer(outputIndex, false)
+                    activeCodec.releaseOutputBuffer(outputIndex, false)
                 }
             }
             if (frames.size < 5) return AnalysisOutcome.CorruptedOrEmpty
@@ -857,8 +856,8 @@ object BeatAnalyzer {
         } catch (e: Exception) {
             return AnalysisOutcome.DecodeError(e.localizedMessage ?: "неизвестная ошибка")
         } finally {
-            try { codec?.stop() } catch (_: Exception) { }
-            try { codec?.release() } catch (_: Exception) { }
+            try { codecToClose?.stop() } catch (_: Exception) { }
+            try { codecToClose?.release() } catch (_: Exception) { }
             try { extractor.release() } catch (_: Exception) { }
         }
     }
